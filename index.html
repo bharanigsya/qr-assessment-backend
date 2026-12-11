@@ -155,7 +155,7 @@
     display:block;font-size:11px;letter-spacing:.08em;text-transform:uppercase;
     color:var(--text-dim);margin-bottom:8px;margin-top:22px;font-weight:600;
   }
-  input[type=text], input[type=email], input[type=tel], select{
+  input[type=text], input[type=email], input[type=tel], input[type=password], select{
     width:100%;padding:13px 14px;
     border:1.5px solid var(--line);border-radius:var(--radius-sm);
     font-family:var(--font);font-size:15px;
@@ -461,7 +461,11 @@ const el = html => {
       body: JSON.stringify({ id, pass })
     });
     const data = await res.json().catch(()=>({}));
-    if(!res.ok) throw new Error(data.error || 'Login failed');
+    if(!res.ok){
+      // A JSON error means the portal server answered; anything else means the request never reached it.
+      if(data && data.error) throw new Error(data.error);
+      throw new Error(`Could not reach the login server (HTTP ${res.status}). Open the portal from the Render link, not Netlify or a saved file.`);
+    }
     return data; // { token, role, name }
   };
 

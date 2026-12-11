@@ -56,11 +56,11 @@ app.get('/health', cors({ origin: '*', methods: ['GET'] }), (req, res) => {
   res.status(dbReady ? 200 : 503).json({ ok: dbReady, service: 'qr-assessment-portal' });
 });
 
-app.use(
-  cors({
-    origin: (origin, cb) => cb(null, !origin || ALLOWED_ORIGINS.includes(origin)),
-  })
-);
+// Staff sign-in uses Bearer tokens (never cookies), so another website cannot act as a logged-in
+// user just by calling this API. That makes it safe to accept browser calls from any origin,
+// which lets the same page work from Render, Netlify, previews or a custom domain without config.
+// ALLOWED_ORIGINS is no longer required (kept only for reference / logging).
+app.use(cors({ origin: true, credentials: false }));
 
 app.use((req, res, next) => {
   res.set({

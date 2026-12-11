@@ -21,6 +21,11 @@ app.disable('x-powered-by');
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // staff sessions last 12 hours
 const MIN_PASSWORD_LEN = 8;
 const LEGACY_DEFAULT_ADMIN_PASS = 'QRHR2026'; // was hard-coded in the old index.html (public)
+// Test length the server enforces (the frontend timer is 20 minutes). A short grace period
+// covers slow networks / save retries; anything later is marked "late" for HR.
+const TEST_LIMIT_MS = (Number(process.env.TEST_LIMIT_MIN) || 20) * 60 * 1000;
+const SUBMIT_GRACE_MS = (Number(process.env.SUBMIT_GRACE_SEC) || 120) * 1000;
+const START_TOKEN_TTL_MS = 3 * 60 * 60 * 1000;
 
 let AUTH_SECRET = process.env.AUTH_SECRET;
 if (!AUTH_SECRET || AUTH_SECRET.length < 16) {
@@ -314,7 +319,7 @@ function verifyToken(token) {
 }
 
 // Attaches req.user = { role: 'admin'|'coordinator', sub, name } or null.
-// Coordinators are re-checked against the DB so "Remove access" takes effect immediately.
+// Accounts are re-checked against the DB so "Remove access" and password changes take effect immediately.
 async function authenticate(req, res, next) {
   req.user = null;
   const m = /^Bearer (.+)$/.exec(req.get('Authorization') || '');
@@ -322,12 +327,15 @@ async function authenticate(req, res, next) {
     const p = verifyToken(m[1]);
     if (p) {
       try {
+        // Tokens carry a version; changing a password bumps it, which signs out old sessions.
         if (p.role === 'admin') {
-          req.user = { role: 'admin', sub: 'admin', name: 'Admin' };
+          const creds = await loadCreds();
+          if (creds && (creds.admin.tokenVersion || 0) === (p.ver || 0))
+            req.user = { role: 'admin', sub: 'admin', name: 'Admin' };
         } else if (p.role === 'coordinator') {
           const creds = await loadCreds();
           const c = creds && creds.coordinators.find(x => x.id === p.sub);
-          if (c) req.user = { role: 'coordinator', sub: c.id, name: c.name };
+          if (c && (c.tokenVersion || 0) === (p.ver || 0)) req.user = { role: 'coordinator', sub: c.id, name: c.name };
         }
       } catch (err) {
         console.error(err);
@@ -369,12 +377,14 @@ app.post('/api/login', async (req, res) => {
     let role = null;
     let name = null;
     let sub = null;
+    let ver = 0;
     let hash = DUMMY_HASH;
     if (id === creds.admin.id) {
       hash = creds.admin.hash;
       role = 'admin';
       name = 'Admin';
       sub = 'admin';
+      ver = creds.admin.tokenVersion || 0;
     } else {
       const c = creds.coordinators.find(x => x.id === id);
       if (c) {
@@ -382,6 +392,7 @@ app.post('/api/login', async (req, res) => {
         role = 'coordinator';
         name = c.name;
         sub = c.id;
+        ver = c.tokenVersion || 0;
       }
     }
     const ok = await verifyPassword(pass, hash);
@@ -390,7 +401,7 @@ app.post('/api/login', async (req, res) => {
       return res.status(401).json({ error: 'Incorrect ID or password.' });
     }
     loginFailLimiter.clear(ip);
-    const token = signToken({ role, sub, name, exp: Date.now() + TOKEN_TTL_MS });
+    const token = signToken({ role, sub, name, ver, exp: Date.now() + TOKEN_TTL_MS });
     res.json({ token, role, name });
   } catch (err) {
     console.error(err);
@@ -455,9 +466,15 @@ app.post('/api/admin/account', requireAdmin, async (req, res) => {
     if (creds.coordinators.some(c => c.id === id))
       return res.status(409).json({ error: 'That ID is already used by a coordinator.' });
     creds.admin.id = id;
-    if (pass) creds.admin.hash = await hashPassword(pass);
+    let token;
+    if (pass) {
+      creds.admin.hash = await hashPassword(pass);
+      // Sign out every other admin session; hand this browser a fresh token.
+      creds.admin.tokenVersion = (creds.admin.tokenVersion || 0) + 1;
+      token = signToken({ role: 'admin', sub: 'admin', name: 'Admin', ver: creds.admin.tokenVersion, exp: Date.now() + TOKEN_TTL_MS });
+    }
     await saveCreds(creds);
-    res.json({ ok: true });
+    res.json(token ? { ok: true, token } : { ok: true });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Server error' });
@@ -468,16 +485,39 @@ app.post('/api/admin/account', requireAdmin, async (req, res) => {
 // Candidate-facing endpoints (no login, tightly scoped)
 // ---------------------------------------------------------------------------
 const RESULT_KEY_RE = /^result:([a-z0-9_-]{1,40}):\d{10,15}_[a-z0-9]{3,10}$/;
-const PROGRESS_KEY_RE = /^progress:[a-z0-9_-]{1,40}:\d{10,15}$/;
 const MAX_RESULT_BYTES = 1024 * 1024;
-const MAX_PROGRESS_BYTES = 64 * 1024;
+
+// Names compare case- and spacing-insensitively. Contacts: emails lowercased; phone numbers
+// compared on their last 10 digits. Too-short contacts are ignored.
+const normName = s => String(s == null ? '' : s).trim().toLowerCase().replace(/\s+/g, ' ');
+function normContact(s) {
+  s = String(s == null ? '' : s).trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('@')) return s.length >= 5 ? s : '';
+  const digits = s.replace(/\D/g, '');
+  return digits.length >= 7 ? digits.slice(-10) : '';
+}
+
+// Issues a signed start ticket when a candidate begins the test. The server's own clock is
+// used for timing, so the duration and the time limit no longer depend on the browser.
+app.post('/api/start', (req, res) => {
+  if (publicWriteLimiter.hit(req.ip)) return res.status(429).json({ error: 'Too many requests' });
+  const roleId = String((req.body && req.body.roleId) || '');
+  if (!/^[a-z0-9_-]{1,40}$/.test(roleId) || !ANSWER_KEY.roles[roleId]) return res.status(400).json({ error: 'Unknown role' });
+  const startedAt = Date.now();
+  const nonce = crypto.randomBytes(6).toString('hex').slice(0, 8); // [a-f0-9]{8}, fits the result key format
+  const startToken = signToken({ typ: 'start', roleId, startedAt, nonce, exp: startedAt + START_TOKEN_TTL_MS });
+  res.set('Cache-Control', 'no-store');
+  res.json({ startToken, startedAt, nonce, limitSec: Math.round(TEST_LIMIT_MS / 1000) });
+});
 
 // "Has this person already taken this role's test?" without exposing anyone's results.
 app.post('/api/check-attempt', async (req, res) => {
   if (publicWriteLimiter.hit(req.ip)) return res.status(429).json({ error: 'Too many requests' });
   try {
     const roleId = String((req.body && req.body.roleId) || '');
-    const name = String((req.body && req.body.name) || '').trim().toLowerCase();
+    const name = normName(req.body && req.body.name);
+    const contact = normContact(req.body && req.body.contact);
     if (!/^[a-z0-9_-]{1,40}$/.test(roleId) || !name) return res.json({ already: false });
     const { rows } = await pool.query(
       `SELECT value FROM kv_store WHERE shared = TRUE AND store_key LIKE $1 ESCAPE '\\'`,
@@ -487,7 +527,9 @@ app.post('/api/check-attempt', async (req, res) => {
     for (const r of rows) {
       try {
         const rec = JSON.parse(r.value);
-        if (rec && typeof rec.name === 'string' && rec.name.trim().toLowerCase() === name) {
+        if (!rec) continue;
+        // Same name, or the same email/phone under a differently typed name.
+        if (normName(rec.name) === name || (contact && normContact(rec.contact) === contact)) {
           already = true;
           break;
         }
@@ -504,7 +546,7 @@ app.post('/api/check-attempt', async (req, res) => {
 // Key/value storage API
 //   - staff (admin + coordinator): read results and settings
 //   - admin: everything else (settings, delete, restore backups)
-//   - public: may only SUBMIT a result (insert-only) or write a progress snapshot
+//   - public: may only SUBMIT a result (insert-only)
 //   - app:credentials is never reachable through this API
 // ---------------------------------------------------------------------------
 const isCredKey = k => k === CREDS_KEY;
@@ -525,7 +567,7 @@ const cleanCount = n => {
 
 // Rebuilds a trusted result record from what the candidate did. Nothing the client says about
 // score/percent/roleName/timing is believed; only name, contact, answers and monitoring data are used.
-function buildResultRecord(rec, roleId, startedAtFromKey) {
+function buildResultRecord(rec, roleId, startedAtFromKey, keySuffix) {
   const role = ANSWER_KEY.roles[roleId];
   if (!role) return null;
   const setId = rec.setId === 'B' ? 'B' : 'A';
@@ -568,8 +610,19 @@ function buildResultRecord(rec, roleId, startedAtFromKey) {
 
   const endReason = END_REASONS.has(rec.endReason) ? rec.endReason : 'manual';
   const now = Date.now();
-  // The key's timestamp is client-supplied; only trust it if it is plausible.
-  const startedAt = startedAtFromKey > now - 24 * 3600 * 1000 && startedAtFromKey <= now ? startedAtFromKey : now;
+
+  // Trust the start time only if it comes from a valid start ticket issued for this exact
+  // role and result key. Otherwise fall back to the (client-supplied) key time, marked unverified.
+  let startVerified = false;
+  let startedAt;
+  const st = verifyToken(rec.startToken);
+  if (st && st.typ === 'start' && st.roleId === roleId && st.startedAt === startedAtFromKey && st.nonce === keySuffix) {
+    startVerified = true;
+    startedAt = st.startedAt;
+  } else {
+    startedAt = startedAtFromKey > now - 24 * 3600 * 1000 && startedAtFromKey <= now ? startedAtFromKey : now;
+  }
+  const late = startVerified && now - startedAt > TEST_LIMIT_MS + SUBMIT_GRACE_MS;
   const flagCount = violations.fullscreen + violations.tabswitch + violations.blur + violations.minimize;
 
   return {
@@ -586,7 +639,9 @@ function buildResultRecord(rec, roleId, startedAtFromKey) {
     answers,
     violations,
     violationLog,
-    flagged: !!rec.flagged || flagCount > 0 || endReason === 'violation',
+    flagged: !!rec.flagged || flagCount > 0 || endReason === 'violation' || late,
+    late,
+    startVerified,
     endReason,
     startedAt,
     submittedAt: now,
@@ -628,7 +683,7 @@ app.post('/api/storage', async (req, res) => {
     }
     if (req.user) return res.status(403).json({ error: 'Admin only' });
 
-    // Public: only candidate submissions / progress snapshots
+    // Public: only candidate submissions
     if (publicWriteLimiter.hit(req.ip)) return res.status(429).json({ error: 'Too many requests' });
     const rm = RESULT_KEY_RE.exec(key);
     if (rm && isShared) {
@@ -641,17 +696,12 @@ app.post('/api/storage', async (req, res) => {
       }
       if (!rec || typeof rec !== 'object' || typeof rec.name !== 'string' || !rec.name.trim() || rec.name.length > 200)
         return res.status(400).json({ error: 'Invalid result' });
-      const startedAtFromKey = Number(/:(\d{10,15})_/.exec(key)[1]);
-      const trusted = buildResultRecord(rec, rm[1], startedAtFromKey);
+      const km = /:(\d{10,15})_([a-z0-9]{3,10})$/.exec(key);
+      const trusted = buildResultRecord(rec, rm[1], Number(km[1]), km[2]);
       if (!trusted) return res.status(400).json({ error: 'Invalid result' });
-      const stored = JSON.stringify(trusted);
-      await kvInsertOnly(key, stored, true); // a submitted result can never be overwritten
-      return res.json({ key, value: stored, shared: true });
-    }
-    if (PROGRESS_KEY_RE.test(key) && isShared) {
-      if (Buffer.byteLength(value) > MAX_PROGRESS_BYTES) return res.status(413).json({ error: 'Too large' });
-      await kvUpsert(key, value, true);
-      return res.json({ key, value, shared: true });
+      await kvInsertOnly(key, JSON.stringify(trusted), true); // a submitted result can never be overwritten
+      // Never echo the score back: anonymous callers could use it to reverse-engineer the answer key.
+      return res.json({ ok: true, key });
     }
     return res.status(401).json({ error: 'Login required' });
   } catch (err) {

@@ -150,30 +150,41 @@
       const t = setTimeout(() => controller.abort(), 8000);
       // Prefer /health (JSON). Fall back to root if needed.
       let ok = false;
+      let res = null;
       try {
-        const res = await fetch(PORTAL_URL + '/health', {
+        res = await fetch(PORTAL_URL + '/health', {
           method: 'GET',
           cache: 'no-store',
           signal: controller.signal
         });
-        clearTimeout(t);
-        if (res.ok) ok = true;
       } catch (_) {
-        // health may fail on older deploys — try root with no-cors
+        res = null; // network/CORS failure — fall back below
+      } finally {
+        clearTimeout(t);
       }
-      if (!ok) {
+      if (res && res.ok) {
+        ok = true;
+      } else if (res) {
+        // The server answered but is not ready yet (e.g. 503 while the database starts). Keep waiting.
+        throw new Error('not ready');
+      } else {
+        // /health unreachable (older deploy without CORS on /health) — check the host answers at all.
         const controller2 = new AbortController();
         const t2 = setTimeout(() => controller2.abort(), 8000);
-        await fetch(PORTAL_URL + '/', {
-          method: 'GET',
-          mode: 'no-cors',
-          cache: 'no-store',
-          signal: controller2.signal
-        });
-        clearTimeout(t2);
+        try {
+          await fetch(PORTAL_URL + '/', {
+            method: 'GET',
+            mode: 'no-cors',
+            cache: 'no-store',
+            signal: controller2.signal
+          });
+        } finally {
+          clearTimeout(t2);
+        }
         ok = true; // no-cors: reached host
       }
       setStatus('<strong>Ready!</strong> Opening assessment…');
+      redirected = true;
       setTimeout(() => { window.location.replace(PORTAL_URL); }, 400);
       return true;
     } catch (e) {
@@ -198,9 +209,12 @@
   // Start after a brief moment so the UI paints first
   setTimeout(loop, 300);
 
-  // Fallback: hard redirect after 45s even if checks fail
+  // Fallback: hard redirect after 45s even if checks fail (the portal itself also
+  // retries while the server finishes starting)
+  let redirected = false;
   setTimeout(() => {
-    if (attempts < maxAttempts) {
+    if (!redirected && attempts < maxAttempts) {
+      redirected = true;
       setStatus('Opening portal…');
       window.location.replace(PORTAL_URL);
     }

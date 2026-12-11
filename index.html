@@ -398,8 +398,17 @@ const el = html => {
 </script>
 <script>
 /* ============ STORAGE SHIM (talks to secure backend) ============ */
+// Where the API lives. When this page is served by the Render backend itself (or locally),
+// calls stay same-origin. When it is opened from anywhere else (e.g. the Netlify site),
+// calls go to the Render backend — add that site's address to ALLOWED_ORIGINS on Render.
+const BACKEND_URL = 'https://qr-assessment-backend.onrender.com';
+window.API_BASE = (function(){
+  const h = location.hostname;
+  if (location.origin === BACKEND_URL || h === 'localhost' || h === '127.0.0.1') return '';
+  return BACKEND_URL;
+})();
 (function(){
-  const API_BASE = '';
+  const API_BASE = window.API_BASE;
 
   function authHeaders(){
     const h = { 'Content-Type': 'application/json' };
@@ -455,16 +464,21 @@ const el = html => {
 
   // Staff login helper
   window.apiLogin = async function(id, pass){
-    const res = await fetch(`${API_BASE}/api/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, pass })
-    });
+    let res;
+    try{
+      res = await fetch(`${API_BASE}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, pass })
+      });
+    }catch(_){
+      throw new Error('Could not reach the login server. It may be waking up — wait 30 seconds and try again. If it keeps failing, add this site to ALLOWED_ORIGINS on Render.');
+    }
     const data = await res.json().catch(()=>({}));
     if(!res.ok){
       // A JSON error means the portal server answered; anything else means the request never reached it.
       if(data && data.error) throw new Error(data.error);
-      throw new Error(`Could not reach the login server (HTTP ${res.status}). Open the portal from the Render link, not Netlify or a saved file.`);
+      throw new Error(`Could not reach the login server (HTTP ${res.status}). Please contact the admin.`);
     }
     return data; // { token, role, name }
   };
@@ -522,7 +536,7 @@ async function storageSetWithRetry(key, value, shared, attempts){
 async function loadAccounts(){
   if(!window.__authToken) return { admin: { id: 'admin' }, coordinators: [] };
   try{
-    const res = await fetch('/api/admin/accounts', {
+    const res = await fetch(window.API_BASE + '/api/admin/accounts', {
       headers: { 'Authorization': 'Bearer ' + window.__authToken }
     });
     if(!res.ok) return { admin: { id: 'admin' }, coordinators: [] };
@@ -609,7 +623,7 @@ async function goInstructions(){
   if(btn){ btn.disabled = true; btn.textContent = 'Checking records…'; }
   let already = false;
   try{
-    const res = await fetch('/api/check-attempt', {
+    const res = await fetch(window.API_BASE + '/api/check-attempt', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ roleId: state.candidate.roleId, name: state.candidate.name, contact: state.candidate.email })
@@ -704,7 +718,7 @@ async function fetchStartTicket(roleId){
     try{
       const ctrl = new AbortController();
       const t = setTimeout(()=>ctrl.abort(), 8000);
-      const res = await fetch('/api/start', {
+      const res = await fetch(window.API_BASE + '/api/start', {
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({ roleId }), signal: ctrl.signal
       });
@@ -1304,7 +1318,7 @@ async function addCoordinator(){
   if(!name || !id || !pass){ errEl.textContent='Enter a name, login ID, and password.'; errEl.classList.remove('hidden'); return; }
   if(pass.length < 8){ errEl.textContent='Password must be at least 8 characters.'; errEl.classList.remove('hidden'); return; }
   try{
-    const res = await fetch('/api/admin/coordinators', {
+    const res = await fetch(window.API_BASE + '/api/admin/coordinators', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + window.__authToken },
       body: JSON.stringify({ name, id, pass })
@@ -1320,7 +1334,7 @@ async function addCoordinator(){
 async function removeCoordinator(id){
   showConfirm('Remove this coordinator\'s access? They will no longer be able to log in.', async ()=>{
     try{
-      const res = await fetch('/api/admin/coordinators/' + encodeURIComponent(id), {
+      const res = await fetch(window.API_BASE + '/api/admin/coordinators/' + encodeURIComponent(id), {
         method: 'DELETE',
         headers: { 'Authorization': 'Bearer ' + window.__authToken }
       });
@@ -1335,7 +1349,7 @@ async function changeAdminPass(){
   if(!newId){ showAlert('Admin ID cannot be empty.'); return; }
   if(newPass && newPass.length < 8){ showAlert('Password must be at least 8 characters.'); return; }
   try{
-    const res = await fetch('/api/admin/account', {
+    const res = await fetch(window.API_BASE + '/api/admin/account', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + window.__authToken },
       body: JSON.stringify({ id: newId, pass: newPass || undefined })
